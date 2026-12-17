@@ -471,15 +471,19 @@ uint32_t textCrc32(const std::string& text) {
     return ~crc;
 }
 
+// What gets shown/typed for a tag: its text when it holds text (and the
+// setting is on), otherwise the hex EPC. Used by the ESP32 and the LAN typer.
+std::string shownCode(const std::string& epc) {
+    if (configSnapshot().esp32Text) {
+        const std::string text = epcText(epc);
+        if (!text.empty()) return text;
+    }
+    return epc;
+}
+
 std::string buildScanResultJson(const Reading& reading) {
     std::ostringstream out;
-    // The ESP32 shows and types the "epc" field as-is: send the text form
-    // when the tag holds text (and the setting is on), otherwise hex.
-    std::string shown = reading.epc;
-    if (configSnapshot().esp32Text) {
-        const std::string text = epcText(reading.epc);
-        if (!text.empty()) shown = text;
-    }
+    const std::string shown = shownCode(reading.epc);
     out << "{\"type\":\"scan_result\",\"antenna\":" << reading.antenna
         << ",\"epc\":\"" << jsonEscape(shown) << "\""
         << ",\"rssi\":" << reading.rssi
@@ -597,8 +601,28 @@ std::string filterJson() {
     return out.str();
 }
 
+// ---------------------------------------------------- LAN typer (Windows PC) ---
+// "RFID LAN Typer" on a PC polls the Pi; "Send to PC (LAN)" on the web page
+// (or F8 on the PC) hands it the list, it types each code into the focused
+// window with the same pause / Enter settings as the ESP32, then reports how
+// many it typed; those are not sent again until the log is cleared.
+std::mutex lanMutex;
+int lanReqId = 0;
+bool lanPending = false;
+std::vector<std::string> lanItems;
+std::set<std::string> lanTyped;
+int64_t lanSeenMs = 0;       // last poll from the PC program
+std::string lanMsg;
+int64_t lanMsgMs = 0;
+
+void clearLanTyped() {
+    std::lock_guard<std::mutex> lock(lanMutex);
+    lanTyped.clear();
+}
+
 void resetReadings() {
     ++logGen;
+    clearLanTyped();
     {
         std::lock_guard<std::mutex> lock(filterMutex);
         filterHidden.clear();
@@ -1715,6 +1739,12 @@ std::string stateJson() {
             << (panelMsgMs ? (epochMillisNow() - panelMsgMs) / 1000 : -1);
     }
     {
+        std::lock_guard<std::mutex> lock(lanMutex);
+        const int64_t now = epochMillisNow();
+        out << ",\"lan_pc\":" << (lanSeenMs && now - lanSeenMs < 5000 ? "true" : "false")
+            << ",\"lan_msg\":\"" << jsonEscape(lanMsg) << "\",\"lan_msg_age\":" << (lanMsgMs ? (now - lanMsgMs) / 1000 : -1);
+    }
+    {
         const Config cfg = configSnapshot();
         out << ",\"gate_mode\":" << cfg.gateMode << ",\"gate\":" << effectiveGate(cfg.gateMode) << ",\"esp32_gate\":" << esp32Gate.load();
     }
@@ -1974,11 +2004,59 @@ void handleClient(int client) {
         out = httpResponse("200 OK", "text/csv; charset=utf-8", csv, "Content-Disposition: attachment; filename=\"rfid-" + std::to_string(epochMillisNow() / 1000) + ".csv\"\r\n");
     } else if (m == "POST" && p == "/api/esp32/export") {
         // same as pressing the white button on the panel: the ESP32 types the log over BLE
-        if (!esp32Connected) { bad("ESP32 not connected"); return; }
-        queueEsp32Line("{\"type\":\"export\"}");
+        if (!esp32Connected) {
+            bad("ESP32 not connected");
+        } else {
+            queueEsp32Line("{\"type\":\"export\"}");
+            ok("{\"status\":\"success\"}");
+        }
+    } else if (m == "POST" && p == "/api/lan/send") {
+        std::vector<std::string> list;
+        {
+            std::lock_guard<std::mutex> lock(antennaMutex);
+            const auto& src = bufferMode ? bufferReadings : readings;
+            std::set<std::string> seen;
+            std::lock_guard<std::mutex> lock2(lanMutex);
+            for (const auto& r : src) {
+                const std::string code = shownCode(r.epc);
+                if (lanTyped.count(code) || !seen.insert(code).second) continue;
+                list.push_back(code);
+            }
+        }
+        std::lock_guard<std::mutex> lock(lanMutex);
+        const bool online = lanSeenMs && epochMillisNow() - lanSeenMs < 5000;
+        lanItems = list;
+        lanPending = true;
+        ++lanReqId;
+        lanMsg = online ? "sent " + std::to_string(list.size()) + " codes to the PC" : "PC program not running";
+        lanMsgMs = epochMillisNow();
+        ok("{\"status\":\"success\",\"id\":" + std::to_string(lanReqId) + ",\"n\":" + std::to_string(list.size()) +
+           ",\"pc_online\":" + (online ? "true" : "false") + "}");
+    } else if (m == "GET" && p == "/api/lan/pending") {
+        const Config c = configSnapshot();
+        std::lock_guard<std::mutex> lock(lanMutex);
+        lanSeenMs = epochMillisNow();
+        if (!lanPending) {
+            ok("{\"id\":0}");
+        } else {
+        lanPending = false;
+        std::string body = "{\"id\":" + std::to_string(lanReqId) + ",\"gap\":" + std::to_string(c.kbGapMs) +
+                           ",\"enter\":" + (c.kbEnter ? "true" : "false") + ",\"items\":[";
+        for (size_t i = 0; i < lanItems.size(); ++i) body += (i ? ",\"" : "\"") + jsonEscape(lanItems[i]) + "\"";
+        ok(body + "]}");
+        }
+    } else if (m == "POST" && p == "/api/lan/done") {
+        const int id = jsonInteger(req.body, "id", 0);
+        const int n = jsonInteger(req.body, "n", 0);
+        std::lock_guard<std::mutex> lock(lanMutex);
+        if (id == lanReqId)
+            for (int i = 0; i < n && static_cast<size_t>(i) < lanItems.size(); ++i) lanTyped.insert(lanItems[i]);
+        lanMsg = "PC typed " + std::to_string(n) + (id == lanReqId && static_cast<size_t>(n) < lanItems.size() ? " of " + std::to_string(lanItems.size()) + " (stopped)" : " codes");
+        lanMsgMs = epochMillisNow();
         ok("{\"status\":\"success\"}");
     } else if (m == "POST" && p == "/api/status-clear") {
         ++logGen;
+        clearLanTyped();
         queueEsp32Line("{\"type\":\"clear\"}");  // clear the ESP32 panel log too
         std::lock_guard<std::mutex> lock(antennaMutex);
         readings.clear();
