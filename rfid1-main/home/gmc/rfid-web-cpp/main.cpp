@@ -146,7 +146,10 @@ std::atomic<bool> scanEnabled{false};
 std::atomic<bool> bufferMode{false};
 std::atomic<bool> bufferLogAvailable{false};
 std::atomic<bool> esp32BridgeRunning{true};
-std::atomic<int> logGen{0};  // bumped whenever the log is cleared, so the web page reloads it
+std::atomic<int> logGen{0};
+std::mutex panelMsgMutex;
+std::string panelMsg;        // last status line shown on the ESP32 panel (export result etc.)
+int64_t panelMsgMs = 0;  // bumped whenever the log is cleared, so the web page reloads it
 std::atomic<bool> esp32Connected{false};
 // Channel reported by the ESP32 switch (GPIO25): 0 = unknown, 1 or 2.
 std::atomic<int> esp32Gate{0};
@@ -620,6 +623,12 @@ void processEsp32Line(const std::string& line) {
         // Newer ESP32 firmware repeats its current channel in every pong, so
         // the Pi learns it at boot / after a reconnect without a switch flip.
         setEsp32Gate(jsonInteger(line, "gate", 0), false);
+        return;
+    }
+    if (type == "panel_msg") {
+        std::lock_guard<std::mutex> lock(panelMsgMutex);
+        panelMsg = jsonValue(line, "text");
+        panelMsgMs = epochMillisNow();
         return;
     }
     if (type != "scan_control") return;
@@ -1688,6 +1697,11 @@ std::string stateJson() {
         << ",\"buffer_log_available\":" << (bufferLogAvailable ? "true" : "false")
         << ",\"log_gen\":" << logGen.load();
     {
+        std::lock_guard<std::mutex> lock(panelMsgMutex);
+        out << ",\"panel_msg\":\"" << jsonEscape(panelMsg) << "\",\"panel_msg_age\":"
+            << (panelMsgMs ? (epochMillisNow() - panelMsgMs) / 1000 : -1);
+    }
+    {
         const Config cfg = configSnapshot();
         out << ",\"gate_mode\":" << cfg.gateMode << ",\"gate\":" << effectiveGate(cfg.gateMode) << ",\"esp32_gate\":" << esp32Gate.load();
     }
@@ -1940,6 +1954,11 @@ void handleClient(int client) {
             csv = csvExport(queryParam(req.query, "source") == "buffer" ? bufferReadings : readings);
         }
         out = httpResponse("200 OK", "text/csv; charset=utf-8", csv, "Content-Disposition: attachment; filename=\"rfid-" + std::to_string(epochMillisNow() / 1000) + ".csv\"\r\n");
+    } else if (m == "POST" && p == "/api/esp32/export") {
+        // same as pressing the white button on the panel: the ESP32 types the log over BLE
+        if (!esp32Connected) { bad("ESP32 not connected"); return; }
+        queueEsp32Line("{\"type\":\"export\"}");
+        ok("{\"status\":\"success\"}");
     } else if (m == "POST" && p == "/api/status-clear") {
         ++logGen;
         queueEsp32Line("{\"type\":\"clear\"}");  // clear the ESP32 panel log too

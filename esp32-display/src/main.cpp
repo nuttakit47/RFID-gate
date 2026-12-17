@@ -166,7 +166,8 @@ uint32_t gLastExportButtonMs = 0;
 uint32_t gLastControlButtonMs = 0;
 uint32_t gYellowPressStartMs = 0;
 bool gYellowHoldHandled = false;
-uint32_t gFlashStartMs = 0;  // != 0: all four lights blink twice fast (log cleared)
+uint32_t gFlashStartMs = 0;
+bool gRemoteExport = false;  // "Send via BLE" pressed on the Pi web page = white button  // != 0: all four lights blink twice fast (log cleared)
 String gStatusMessage;
 uint32_t gStatusMessageUntilMs = 0;
 
@@ -556,6 +557,8 @@ void processLine(char *line, size_t length) {
     handleError(doc);
   } else if (strcmp(type, "clear") == 0) {
     handleRemoteClear();
+  } else if (strcmp(type, "export") == 0) {
+    gRemoteExport = true;
   }
   // Unknown types are ignored so the schema can grow later.
 }
@@ -872,8 +875,12 @@ void typeLogOverBleKeyboard() {
 // it while scanning is running, or with nothing logged yet, is a no-op.
 void pollExportButton() {
   uint32_t now = millis();
-  if (now - gLastExportButtonMs < kDebounceMs) return;
-  if (digitalRead(kExportButtonPin) != LOW && digitalRead(kWhiteButtonPin) != LOW) return;
+  const bool remote = gRemoteExport;
+  gRemoteExport = false;
+  if (!remote) {
+    if (now - gLastExportButtonMs < kDebounceMs) return;
+    if (digitalRead(kExportButtonPin) != LOW && digitalRead(kWhiteButtonPin) != LOW) return;
+  }
 
   gLastExportButtonMs = now;
 
@@ -1214,8 +1221,23 @@ void setup() {
   gScreenDirty = true;
 }
 
+// Mirrors the panel's status line to the Pi, so the web page shows the
+// result of "Send via BLE" (and of the white button).
+void reportStatusToPi() {
+  static String lastSent;
+  const String key = gStatusMessage + '|' + String(gStatusMessageUntilMs);  // same text again = new event
+  if (key == lastSent) return;
+  lastSent = key;
+  if (gStatusMessage.length() == 0) return;
+  JsonDocument doc;
+  doc["type"] = "panel_msg";
+  doc["text"] = gStatusMessage;
+  sendJsonToPi(doc);
+}
+
 void loop() {
   kb::service();
+  reportStatusToPi();
   pollWireSerial();
   pollOtaTimeout();
   if (gOtaActive) return;  // keep the loop tight while flashing: wire link only
