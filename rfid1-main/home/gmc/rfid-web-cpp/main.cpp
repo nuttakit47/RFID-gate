@@ -115,6 +115,10 @@ struct Config {
     int gateMode = -1;
     // ESP32 panel shows/types the decoded text instead of hex when the EPC is text.
     bool esp32Text = true;
+    // ESP32 keyboard typing: pause after each code (the customer's system
+    // takes a code once typing stops for ~1-2 s) and whether to press Enter.
+    int kbGapMs = 1500;
+    bool kbEnter = true;
 };
 
 std::array<AntennaState, ReceiverCount> antennaStates;
@@ -344,7 +348,8 @@ std::string configToJson(const Config& c) {
     arr("yaw", c.yaw);
     arr("tilt", c.tilt);
     arr("beam", c.beam);
-    out << "],\"level_split\":" << c.levelSplit << ",\"gate_mode\":" << c.gateMode << ",\"esp32_text\":" << (c.esp32Text ? "true" : "false") << "}";
+    out << "],\"level_split\":" << c.levelSplit << ",\"gate_mode\":" << c.gateMode << ",\"esp32_text\":" << (c.esp32Text ? "true" : "false")
+        << ",\"kb_gap_ms\":" << c.kbGapMs << ",\"kb_enter\":" << (c.kbEnter ? "true" : "false") << "}";
     return out.str();
 }
 
@@ -384,6 +389,8 @@ bool applyConfigJson(Config& c, const std::string& body, std::string& error) {
     if (!angles("yaw", c.yaw, -360, 360)) return false;
     if (!angles("tilt", c.tilt, -90, 90)) return false;
     if (!angles("beam", c.beam, 10, 180)) return false;
+    if (jsonHasKey(body, "kb_gap_ms")) c.kbGapMs = std::max(0, std::min(10000, jsonInteger(body, "kb_gap_ms", c.kbGapMs)));
+    if (jsonHasKey(body, "kb_enter")) c.kbEnter = body.find("\"kb_enter\":true") != std::string::npos || body.find("\"kb_enter\": true") != std::string::npos;
     if (jsonHasKey(body, "esp32_text")) c.esp32Text = body.find("\"esp32_text\":true") != std::string::npos || body.find("\"esp32_text\": true") != std::string::npos;
     if (jsonHasKey(body, "gate_mode")) {
         const int g = jsonInteger(body, "gate_mode", -2);
@@ -446,7 +453,9 @@ std::deque<std::string> esp32Queue;
 
 std::string buildStatusJson(bool scanning) {
     std::ostringstream out;
-    out << "{\"type\":\"status\",\"device_id\":\"" << jsonEscape(Esp32DeviceId) << "\",\"scan_state\":" << (scanning ? 1 : 0) << "}";
+    const Config c = configSnapshot();
+    out << "{\"type\":\"status\",\"device_id\":\"" << jsonEscape(Esp32DeviceId) << "\",\"scan_state\":" << (scanning ? 1 : 0)
+        << ",\"kb_gap\":" << c.kbGapMs << ",\"kb_enter\":" << (c.kbEnter ? 1 : 0) << "}";
     return out.str();
 }
 
@@ -956,6 +965,10 @@ void esp32Loop() {
             if (now - lastHeartbeat >= std::chrono::milliseconds(500)) {
                 lastHeartbeat = now;
                 queueEsp32Heartbeat();
+                // full status every 10 s too: an ESP32 that just restarted
+                // (update, reset) gets the scan state and typing settings
+                static int beats = 0;
+                if (++beats % 20 == 0) queueEsp32Status(scanEnabled);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -1810,16 +1823,21 @@ void handleClient(int client) {
     } else if (m == "GET" && p == "/api/config") {
         ok(configToJson(configSnapshot()));
     } else if (m == "POST" && p == "/api/config") {
-        std::lock_guard<std::mutex> lock(configMutex);
-        Config updated = config;
-        std::string error;
-        if (!applyConfigJson(updated, req.body, error)) {
-            bad(error);
-        } else {
-            config = updated;
-            const bool saved = saveConfigLocked();
-            ok("{\"status\":\"success\",\"saved\":" + std::string(saved ? "true" : "false") + ",\"config\":" + configToJson(config) + "}");
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(configMutex);
+            Config updated = config;
+            std::string error;
+            if (!applyConfigJson(updated, req.body, error)) {
+                bad(error);
+            } else {
+                config = updated;
+                changed = true;
+                const bool saved = saveConfigLocked();
+                ok("{\"status\":\"success\",\"saved\":" + std::string(saved ? "true" : "false") + ",\"config\":" + configToJson(config) + "}");
+            }
         }
+        if (changed) queueEsp32Status(scanEnabled);  // typing settings reach the ESP32 at once
     } else if (m == "POST" && p == "/api/antenna-power") {
         // Legacy: {"power":N} sets every antenna; {"antenna":A,"power":N} sets one.
         const int power = jsonInteger(req.body, "power");

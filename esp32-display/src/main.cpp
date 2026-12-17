@@ -167,7 +167,10 @@ uint32_t gLastControlButtonMs = 0;
 uint32_t gYellowPressStartMs = 0;
 bool gYellowHoldHandled = false;
 uint32_t gFlashStartMs = 0;
-bool gRemoteExport = false;  // "Send via BLE" pressed on the Pi web page = white button  // != 0: all four lights blink twice fast (log cleared)
+bool gRemoteExport = false;
+// Typing settings from the Pi web page (sent in every status line).
+uint32_t gKbGapMs = 1500;  // pause after each code: the customer's system takes a code once typing stops
+bool gKbEnter = true;      // press Enter after each code  // "Send via BLE" pressed on the Pi web page = white button  // != 0: all four lights blink twice fast (log cleared)
 String gStatusMessage;
 uint32_t gStatusMessageUntilMs = 0;
 
@@ -312,6 +315,8 @@ void handleStatus(JsonDocument &doc) {
   gStatus.deviceId = String((const char *)(doc["device_id"] | gStatus.deviceId.c_str()));
   const uint8_t wasState = gStatus.scanState;
   gStatus.scanState = doc["scan_state"] | gStatus.scanState;
+  if (doc["kb_gap"].is<int>()) gKbGapMs = static_cast<uint32_t>(constrain(doc["kb_gap"].as<int>(), 0, 10000));
+  if (doc["kb_enter"].is<int>()) gKbEnter = doc["kb_enter"].as<int>() != 0;
   if (wasState == 1 && gStatus.scanState != 1 && !gTypingInProgress) {
     // stopped from anywhere (web, Pi): live typing ends like with the red button,
     // so a later start from the web does not suddenly type into the PC
@@ -830,6 +835,17 @@ void flushPendingLiveRows() {
 // focused on the paired PC, via the BLE HID keyboard link. Rows added by
 // tags arriving mid-export are not part of this batch - they are typed
 // live right after it (see applyTagReading).
+// Pause between codes (web setting), still reacting to red (cancel) and
+// white (pause) and to the Pi link while waiting.
+void rowGap() {
+  const uint32_t start = millis();
+  while (!gExportAborted && (millis() - start < gKbGapMs || gExportPaused)) {
+    exportYield();
+    delay(5);
+  }
+  if (gKbGapMs == 0) delay(40);
+}
+
 void typeLogOverBleKeyboard() {
   gTypingInProgress = true;
   gExportAborted = false;
@@ -847,11 +863,12 @@ void typeLogOverBleKeyboard() {
       gExportDone = i + 1;
       continue;
     }
-    String row = String(entry.epc) + '\n';
+    String row = String(entry.epc);
+    if (gKbEnter) row += '\n';
     typeCharByChar(row);
     gExportDone = i + 1;
     gScreenDirty = true;
-    delay(40);
+    rowGap();
   }
   gBatchExporting = false;
 
