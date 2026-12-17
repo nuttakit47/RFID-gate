@@ -14,6 +14,8 @@ const uint8_t kReportMap[] = {
     0xC0};
 
 NimBLEHIDDevice *gHid = nullptr;
+NimBLEServer *gServer = nullptr;
+uint32_t gAdvRestarts = 0;
 NimBLECharacteristic *gInput = nullptr;
 volatile bool gConnected = false;
 volatile bool gSubscribed = false;
@@ -80,6 +82,7 @@ void begin(const char *name) {
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
 
   NimBLEServer *server = NimBLEDevice::createServer();
+  gServer = server;
   server->setCallbacks(&gServerCb, false);
   server->advertiseOnDisconnect(true);
 
@@ -110,6 +113,40 @@ bool capsLock() { return gCaps; }
 uint32_t sent() { return gSent; }
 uint32_t failed() { return gFailed; }
 uint32_t resends() { return gResends; }
+uint32_t advRestarts() { return gAdvRestarts; }
+
+// Keeps the keyboard findable however long nobody connects: advertising can
+// stop (a connection attempt that never completed, a stack hiccup) and then
+// the phone/PC can never connect again until the ESP32 is reset.
+void service() {
+  static uint32_t lastCheckMs = 0, lastKickMs = 0;
+  const uint32_t now = millis();
+  if (now - lastCheckMs < 1000) return;
+  lastCheckMs = now;
+  if (gServer && gConnected && gServer->getConnectedCount() == 0) {
+    // missed the disconnect event: we are actually free
+    gConnected = false;
+    gSubscribed = false;
+    gAuth = 0;
+    gConnectMs = 0;
+  }
+  if (gConnected) {
+    lastKickMs = now;
+    return;
+  }
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  if (!adv->isAdvertising()) {
+    adv->start();
+    ++gAdvRestarts;
+    Serial.println("[BLE] advertising had stopped - restarted");
+    lastKickMs = now;
+  } else if (now - lastKickMs > 60000) {
+    // nobody connected for a minute: restart advertising anyway (cheap, clears stuck states)
+    adv->stop();
+    adv->start();
+    lastKickMs = now;
+  }
+}
 
 bool ready() {
   if (!gConnected || gAuth < 0) return false;

@@ -15,6 +15,9 @@ bool capsLock();       // PC/phone Caps Lock LED
 uint32_t sent();       // reports queued OK
 uint32_t failed();     // reports the stack refused (then resent)
 uint32_t resends();
+uint32_t advRestarts();
+// call from loop(): restarts advertising if it stopped while nobody is connected
+void service();
 // Sends one keyboard state (modifier byte + one key, 0 = none); retries until
 // the stack accepts it. Same state twice is harmless.
 bool sendState(uint8_t modifiers, uint8_t usage);

@@ -1215,6 +1215,7 @@ void setup() {
 }
 
 void loop() {
+  kb::service();
   pollWireSerial();
   pollOtaTimeout();
   if (gOtaActive) return;  // keep the loop tight while flashing: wire link only
